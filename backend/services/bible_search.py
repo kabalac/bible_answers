@@ -1,9 +1,9 @@
-import os
+import math
 import re
+from collections import Counter
 
 import chromadb
 from dotenv import load_dotenv
-from huggingface_hub import InferenceClient
 
 from services.llm_service import LLMService
 
@@ -293,22 +293,6 @@ class BibleSearch:
 
         print("Loading Bible search service...")
 
-        hf_token = os.getenv("HF_TOKEN")
-
-        if not hf_token:
-            raise RuntimeError(
-                "HF_TOKEN is not configured."
-            )
-
-        self.embedding_client = InferenceClient(
-            provider="hf-inference",
-            api_key=hf_token
-        )
-
-        self.embedding_model = (
-            "sentence-transformers/all-MiniLM-L6-v2"
-        )
-
         self.client = chromadb.PersistentClient(
             path="data/chroma_db"
         )
@@ -323,6 +307,7 @@ class BibleSearch:
             f"Bible search ready. "
             f"{self.collection.count()} verses available."
         )
+
 
     # ============================================================
     # DETECT EMOTIONAL CATEGORY
@@ -402,60 +387,120 @@ class BibleSearch:
         )
 
         print(
-            "\nSEARCH QUERY:",
+            "\\nSEARCH QUERY:",
             expanded_query
         )
 
-        query_embedding = self.embedding_client.feature_extraction(
-            expanded_query,
-            model=self.embedding_model
-        )
-
-        # Convert numpy arrays to regular Python lists
-        # when required by ChromaDB.
-        if hasattr(query_embedding, "tolist"):
-            query_embedding = query_embedding.tolist()
-
-        # Hugging Face feature extraction can return
-        # a 2D token-level embedding depending on the
-        # provider implementation. Convert it to a
-        # single sentence embedding if necessary.
-        if (
-            isinstance(query_embedding, list)
-            and query_embedding
-            and isinstance(query_embedding[0], list)
-        ):
-            query_embedding = [
-                sum(values) / len(values)
-                for values in zip(*query_embedding)
-            ]
-
-        results = self.collection.query(
-            query_embeddings=[query_embedding],
-            n_results=limit,
+        # Local BM25 retrieval: no hosted embedding API required.
+        # Read the existing Scripture corpus from ChromaDB and
+        # rank verses using query-term relevance.
+        results = self.collection.get(
             include=[
                 "documents",
                 "metadatas",
-                "distances",
-            ],
+            ]
         )
 
-        verses = []
+        documents = results.get("documents") or []
+        metadatas = results.get("metadatas") or []
 
-        for document, metadata, distance in zip(
-            results["documents"][0],
-            results["metadatas"][0],
-            results["distances"][0],
+        if not documents:
+            return []
+
+        stop_words = {
+            "a", "an", "and", "are", "as", "at", "be", "been",
+            "but", "by", "for", "from", "had", "has", "have",
+            "he", "her", "his", "i", "in", "is", "it", "its",
+            "me", "my", "of", "on", "or", "our", "she", "that",
+            "the", "their", "them", "there", "these", "they",
+            "this", "to", "us", "was", "we", "were", "what",
+            "when", "where", "which", "who", "why", "will",
+            "with", "you", "your",
+        }
+
+        query_tokens = [
+            token
+            for token in re.findall(r"[a-z0-9']+", expanded_query.lower())
+            if len(token) > 1 and token not in stop_words
+        ]
+
+        if not query_tokens:
+            query_tokens = [
+                token
+                for token in re.findall(r"[a-z0-9']+", feeling.lower())
+                if len(token) > 1
+            ]
+
+        if not query_tokens:
+            return []
+
+        query_terms = set(query_tokens)
+        tokenized_documents = []
+        document_frequency = Counter()
+        total_length = 0
+
+        for document in documents:
+            tokens = re.findall(r"[a-z0-9']+", (document or "").lower())
+            frequencies = Counter(tokens)
+            tokenized_documents.append((frequencies, len(tokens)))
+            total_length += len(tokens)
+
+            for term in query_terms:
+                if frequencies.get(term, 0) > 0:
+                    document_frequency[term] += 1
+
+        total_documents = len(documents)
+        average_length = total_length / max(total_documents, 1)
+        ranked = []
+
+        # BM25 parameters.
+        k1 = 1.5
+        b = 0.75
+
+        for index, (frequencies, document_length) in enumerate(
+            tokenized_documents
         ):
-            verses.append({
-                "book": metadata["book"],
-                "chapter": metadata["chapter"],
-                "verse": metadata["verse"],
-                "text": document,
-                "distance": distance,
-            })
+            score = 0.0
 
-        return verses
+            for term in query_terms:
+                term_frequency = frequencies.get(term, 0)
+
+                if term_frequency == 0:
+                    continue
+
+                df = document_frequency[term]
+                inverse_document_frequency = math.log(
+                    1 + (
+                        total_documents - df + 0.5
+                    ) / (df + 0.5)
+                )
+
+                denominator = term_frequency + k1 * (
+                    1 - b + b * document_length / max(average_length, 1)
+                )
+
+                score += inverse_document_frequency * (
+                    term_frequency * (k1 + 1)
+                ) / denominator
+
+            if score > 0:
+                metadata = metadatas[index]
+                ranked.append({
+                    "book": metadata["book"],
+                    "chapter": metadata["chapter"],
+                    "verse": metadata["verse"],
+                    "text": documents[index],
+                    # Preserve the distance field expected by the
+                    # existing candidate-scoring function.
+                    "distance": 1.0 / (1.0 + score),
+                })
+
+        ranked.sort(
+            key=lambda verse: verse["distance"]
+        )
+
+        return ranked[:limit]
+
 
     # ============================================================
     # SCORE CANDIDATES
