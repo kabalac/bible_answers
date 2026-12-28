@@ -231,9 +231,9 @@ function App() {
                 console.error("Analytics error:", error);
               });
 
-              alert("Please donate ₹1 to your nearby church.");
+              alert("Help Keep Bible Answers Free ❤️");
             }}
-            title="Donate ₹1 to your nearby church"
+            title="Help Keep Bible Answers Free ❤️"
           >
             Donate
           </button>
