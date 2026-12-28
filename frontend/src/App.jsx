@@ -515,7 +515,7 @@ function App() {
           </nav>
 
           <div className="footer-meta">
-            <span>© 2026 Bible Answers • Beta • v0.1.0</span>
+            <span>© 2027 Bible Answers • Beta • v1.0.1</span>
             <span>Developed by Karthi Balasundaram</span>
             <a
               href="mailto:karthibala414@gmail.com?subject=Bible%20Answers%20Beta%20Feedback"
